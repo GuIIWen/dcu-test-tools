@@ -31,7 +31,14 @@ from dcu_test_tools.compare_runs import (
 from dcu_test_tools.plan_gate import evaluate_plan, resume_plan
 from dcu_test_tools.preflight import compute_bundle_sha256, run_preflight
 from dcu_test_tools.raw_recorder import AsyncLoopLagProbe, RawInputRecorder
-from dcu_test_tools.spec import EXIT_BLOCKED, EXIT_CONFLICT, EXIT_NEEDS_CLARIFICATION, EXIT_READY, SCHEMA_VERSION
+from dcu_test_tools.spec import (
+    EXIT_BLOCKED,
+    EXIT_CONFLICT,
+    EXIT_FAIL,
+    EXIT_NEEDS_CLARIFICATION,
+    EXIT_READY,
+    SCHEMA_VERSION,
+)
 from dcu_test_tools.workspace import ExperimentWorkspace, WorkspaceConflictError
 
 GENERIC_RULES_PATH = REPO_ROOT / "diagnostics" / "deployment-preflight" / "rules" / "generic_rules.v1.json"
@@ -1473,8 +1480,10 @@ class TestAdaptersRecorderProbeCpuAndCli(unittest.TestCase):
                     capture_output=True, text=True, check=False,
                 )
                 self.assertEqual(p_ce.returncode, 0, p_ce.stderr)
+                from dcu_test_tools.validator import parse_rfc3339
+
                 env_snap = json.loads(env_rt_p.read_text(encoding="utf-8"))
-                cap_dt = datetime.strptime(env_snap["captured_at"], "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=timezone.utc)
+                cap_dt = parse_rfc3339(env_snap["captured_at"]).astimezone(timezone.utc)
                 # Use REAL vllm naive local completion time 'YYYYMMDD-HHMMSS' in UTC+8 (NOT fake UTC RFC3339!)
                 end_utc = cap_dt + timedelta(seconds=dur - 2.0)
                 end_cst = end_utc.astimezone(timezone(timedelta(hours=8)))
@@ -2120,60 +2129,204 @@ class TestP1FeaturesAndRealMachineCalibrations(unittest.TestCase):
                 tmp = Path(tmpdir)
                 ws_dir = tmp / "runs"
                 ws = ExperimentWorkspace(ws_dir)
-                evaluate_plan(ws, "expRun", _base_plan_draft(cache_mode="cold", min_valid_pairs=1), confirm=True)
+                evaluate_plan(ws, "expRunA", _base_plan_draft(cache_mode="cold", min_valid_pairs=2), confirm=True)
+                evaluate_plan(
+                    ws,
+                    "expRunB",
+                    _base_plan_draft(single_run_baseline=False, cache_mode="cold", min_valid_pairs=2),
+                    from_exp_id="expRunA",
+                    confirm=True,
+                )
 
+                # Real /proc/stat + cgroup v1 (NO mock_cpu_telemetry.json shortcut!)
                 mock_root = tmp / "mockroot"
                 (mock_root / "proc" / "sys" / "kernel" / "random").mkdir(parents=True)
                 (mock_root / "proc" / "sys" / "kernel" / "random" / "boot_id").write_text("boot-run-1\n", encoding="utf-8")
-                (mock_root / "etc").mkdir(parents=True)
-                (mock_root / "etc" / "hostname").write_text("doc-node-run\n", encoding="utf-8")
-                (mock_root / "mock_cpu_telemetry.json").write_text(
-                    json.dumps([{"host_busy_pct": 25.0, "host_iowait_pct": 0.1, "host_steal_pct": 0.0, "cgroup_throttled_ratio": 0.0}]),
+                (mock_root / "proc" / "stat").write_text(
+                    "cpu  1000 0 200 8800 10 0 0 0\ncpu0 500 0 100 4400 5 0 0 0\ncpu1 500 0 100 4400 5 0 0 0\n",
                     encoding="utf-8",
                 )
+                (mock_root / "sys" / "fs" / "cgroup" / "cpu").mkdir(parents=True)
+                (mock_root / "sys" / "fs" / "cgroup" / "cpu" / "cpu.stat").write_text(
+                    "nr_periods 100\nnr_throttled 0\n", encoding="utf-8"
+                )
+                (mock_root / "etc").mkdir(parents=True)
+                (mock_root / "etc" / "hostname").write_text("doc-node-run\n", encoding="utf-8")
 
-                # Tiny mock benchmark script writing official vllm detailed JSON to --result-filename
+                # Mock benchmark simulating startup overhead (0.25s) + active request window (dur_s) + /proc/stat tick progression
                 mock_bench = tmp / "mock_bench.py"
                 mock_bench.write_text(
-                    "import json, sys, time\n"
+                    "import json, os, pathlib, sys, time\n"
                     "out = sys.argv[sys.argv.index('--result-filename') + 1]\n"
-                    "time.sleep(0.2)\n"
-                    "payload = {'backend':'vllm','num_prompts':2,'completed':2,'duration':0.5,"
+                    "dur = float(sys.argv[sys.argv.index('--dur') + 1])\n"
+                    "stat_p = pathlib.Path(sys.argv[sys.argv.index('--stat-file') + 1])\n"
+                    "time.sleep(0.25)  # simulate startup import overhead\n"
+                    "t0 = time.monotonic()\n"
+                    "step = 0\n"
+                    "while time.monotonic() - t0 < dur:\n"
+                    "    step += 1\n"
+                    "    tmp_s = stat_p.with_name(f'stat.tmp.{os.getpid()}')\n"
+                    "    tmp_s.write_text(\n"
+                    "        f'cpu  {1000 + step*25} 0 {200 + step*5} {8800 + step*70} 10 0 0 0\\n'\n"
+                    "        f'cpu0 {500 + step*15} 0 {100 + step*3} {4400 + step*32} 5 0 0 0\\n'\n"
+                    "        f'cpu1 {500 + step*10} 0 {100 + step*2} {4400 + step*38} 5 0 0 0\\n',\n"
+                    "        encoding='utf-8',\n"
+                    "    )\n"
+                    "    try:\n"
+                    "        os.replace(str(tmp_s), str(stat_p))\n"
+                    "    except OSError:\n"
+                    "        pass\n"
+                    "    time.sleep(0.08)\n"
+                    "payload = {'backend':'vllm','num_prompts':2,'completed':2,'duration':dur,"
                     "'input_lens':[128,128],'output_lens':[20,20],'ttfts':[0.05,0.05],'itls':[[0.01]*19]*2,'errors':['','']}\n"
                     "open(out, 'w', encoding='utf-8').write(json.dumps(payload))\n",
                     encoding="utf-8",
                 )
                 srv_log = tmp / "server.log"
                 srv_log.write_text("context_length: 32768\n", encoding="utf-8")
-                res_file = tmp / "r01.json"
 
-                p_ok = subprocess.run(
+                # Verify `run --help` documents `-- <压测命令 ...>`
+                p_help = subprocess.run(
+                    [sys.executable, str(CLI_SCRIPT), "run", "--help"],
+                    capture_output=True, text=True, check=False,
+                )
+                self.assertEqual(p_help.returncode, 0)
+                self.assertIn("-- <压测命令", p_help.stdout)
+
+                # Run 2 repeats A01/A02 (dur=0.50s) and B01/B02 (dur=0.40s -> +25% throughput) end-to-end via `run`
+                for exp_name, aid, dur_s in (
+                    ("expRunA", "A01", "0.50"),
+                    ("expRunA", "A02", "0.50"),
+                    ("expRunB", "B01", "0.40"),
+                    ("expRunB", "B02", "0.40"),
+                ):
+                    res_file = tmp / f"{aid}.json"
+                    p_ok = subprocess.run(
+                        [
+                            sys.executable, str(CLI_SCRIPT), "run", exp_name, aid,
+                            "--workspace", str(ws_dir),
+                            "--metrics-url", f"http://127.0.0.1:{port}/metrics",
+                            "--server-log", str(srv_log),
+                            "--image-digest", "sha256:run-img-v1",
+                            "--clock-policy", "manual",
+                            "--mock-root", str(mock_root),
+                            "--probe-only",
+                            "--sample-interval-sec", "0.1",
+                            "--json",
+                            "--",
+                            sys.executable, str(mock_bench),
+                            "--result-filename", str(res_file),
+                            "--dur", dur_s,
+                            "--stat-file", str(mock_root / "proc" / "stat"),
+                        ],
+                        capture_output=True, text=True, check=False,
+                    )
+                    self.assertEqual(p_ok.returncode, EXIT_READY, p_ok.stdout + p_ok.stderr)
+                    s_ok = json.loads(p_ok.stdout)
+                    self.assertEqual(s_ok["state"], "completed")
+                    self.assertEqual(s_ok["cache_status"], "PASS")
+                    self.assertEqual(s_ok["cpu_status"], "clean")
+                    self.assertEqual(s_ok["rejected_out_of_window_evidence"], [], s_ok)
+
+                    obs_man = json.loads((ws.attempt_dir(exp_name, aid) / "manifest.json").read_text(encoding="utf-8"))
+                    self.assertEqual(obs_man["fields"]["runtime.host"]["status"], "verified")
+                    self.assertEqual(obs_man["fields"]["runtime.image_digest"]["status"], "verified")
+                    obs_met = json.loads((ws.attempt_dir(exp_name, aid) / "metrics.json").read_text(encoding="utf-8"))
+                    self.assertGreaterEqual(obs_met["cpu_health"]["samples"], 1)
+
+                # Chain directly into `report expRunB` -> formal_pass=True, 2/2 valid pairs, winner B!
+                p_rep = subprocess.run(
+                    [sys.executable, str(CLI_SCRIPT), "report", "expRunB", "--workspace", str(ws_dir), "--json"],
+                    capture_output=True, text=True, check=False,
+                )
+                self.assertEqual(p_rep.returncode, EXIT_READY, p_rep.stdout + p_rep.stderr)
+                comp = json.loads(p_rep.stdout)
+                self.assertTrue(comp["formal_pass"], comp)
+                self.assertEqual(comp["winner"], "B")
+                self.assertEqual(comp["valid_pair_count"], 2)
+                self.assertEqual(comp["total_pair_count"], 2)
+
+                # Ultra-short run with default 1.0s interval MUST still emit >=1 CPU row (never 0-row CSV!)
+                short_bench = tmp / "short_bench.py"
+                short_bench.write_text(
+                    "import json, sys\n"
+                    "out = sys.argv[sys.argv.index('--result-filename') + 1]\n"
+                    "payload = {'backend':'vllm','num_prompts':1,'completed':1,'duration':0.5,"
+                    "'input_lens':[64],'output_lens':[10],'ttfts':[0.02],'itls':[[0.01]*9],'errors':['']}\n"
+                    "open(out, 'w', encoding='utf-8').write(json.dumps(payload))\n",
+                    encoding="utf-8",
+                )
+                p_short = subprocess.run(
                     [
-                        sys.executable, str(CLI_SCRIPT), "run", "expRun", "R01",
+                        sys.executable, str(CLI_SCRIPT), "run", "expRunA", "A03",
                         "--workspace", str(ws_dir),
-                        "--metrics-url", f"http://127.0.0.1:{port}/metrics",
-                        "--server-log", str(srv_log),
-                        "--image-digest", "sha256:run-img",
-                        "--clock-policy", "manual",
+                        "--mock-root", str(mock_root),
+                        "--probe-only",
+                        "--sample-interval-sec", "1.0",
+                        "--json",
+                        "--",
+                        sys.executable, str(short_bench), "--result-filename", str(tmp / "a03.json"),
+                    ],
+                    capture_output=True, text=True, check=False,
+                )
+                self.assertEqual(p_short.returncode, EXIT_READY, p_short.stdout + p_short.stderr)
+                cpu_lines = (ws.attempt_dir("expRunA", "A03") / "raw" / "cpu_telemetry.csv").read_text(encoding="utf-8").splitlines()
+                self.assertGreaterEqual(len(cpu_lines), 2)
+                self.assertTrue((ws.attempt_dir("expRunA", "A03") / "env_runtime.json").is_file())
+
+                # Bad --metrics-url & missing --server-log: zero raw Traceback AND clean rollback (retryable attempt_id!)
+                p_bad_url = subprocess.run(
+                    [
+                        sys.executable, str(CLI_SCRIPT), "run", "expRunA", "A_RETRY",
+                        "--workspace", str(ws_dir),
+                        "--metrics-url", "http://127.0.0.1:1/metrics",
+                        "--result-file", str(tmp / "retry.json"),
+                        "--mock-root", str(mock_root),
+                        "--probe-only",
+                        "--",
+                        sys.executable, "-c", "pass",
+                    ],
+                    capture_output=True, text=True, check=False,
+                )
+                self.assertEqual(p_bad_url.returncode, EXIT_FAIL)
+                self.assertNotIn("Traceback", p_bad_url.stderr)
+                self.assertFalse(ws.attempt_dir("expRunA", "A_RETRY").exists())
+
+                p_bad_log = subprocess.run(
+                    [
+                        sys.executable, str(CLI_SCRIPT), "run", "expRunA", "A_RETRY",
+                        "--workspace", str(ws_dir),
+                        "--server-log", str(tmp / "no_such_server.log"),
+                        "--result-file", str(tmp / "retry.json"),
+                        "--",
+                        sys.executable, "-c", "pass",
+                    ],
+                    capture_output=True, text=True, check=False,
+                )
+                self.assertEqual(p_bad_log.returncode, EXIT_FAIL)
+                self.assertNotIn("Traceback", p_bad_log.stderr)
+                self.assertFalse(ws.attempt_dir("expRunA", "A_RETRY").exists())
+
+                # Retrying the same attempt_id after fixing args succeeds cleanly!
+                p_retry_ok = subprocess.run(
+                    [
+                        sys.executable, str(CLI_SCRIPT), "run", "expRunA", "A_RETRY",
+                        "--workspace", str(ws_dir),
                         "--mock-root", str(mock_root),
                         "--probe-only",
                         "--sample-interval-sec", "0.1",
                         "--json",
                         "--",
-                        sys.executable, str(mock_bench), "--result-filename", str(res_file),
+                        sys.executable, str(short_bench), "--result-filename", str(tmp / "retry_ok.json"),
                     ],
                     capture_output=True, text=True, check=False,
                 )
-                self.assertEqual(p_ok.returncode, EXIT_READY, p_ok.stdout + p_ok.stderr)
-                s_ok = json.loads(p_ok.stdout)
-                self.assertEqual(s_ok["state"], "completed")
-                self.assertEqual(s_ok["cache_status"], "PASS")
-                self.assertEqual(s_ok["cpu_status"], "clean")
+                self.assertEqual(p_retry_ok.returncode, EXIT_READY, p_retry_ok.stdout + p_retry_ok.stderr)
 
                 # Failing benchmark command MUST record receipt state='failed' and exit 1
                 p_fail = subprocess.run(
                     [
-                        sys.executable, str(CLI_SCRIPT), "run", "expRun", "R02",
+                        sys.executable, str(CLI_SCRIPT), "run", "expRunA", "A_FAIL",
                         "--workspace", str(ws_dir),
                         "--result-file", str(tmp / "never.json"),
                         "--mock-root", str(mock_root),
@@ -2185,11 +2338,203 @@ class TestP1FeaturesAndRealMachineCalibrations(unittest.TestCase):
                     capture_output=True, text=True, check=False,
                 )
                 self.assertEqual(p_fail.returncode, 1)
-                rec_f = json.loads((ws.attempt_dir("expRun", "R02") / "receipt.json").read_text(encoding="utf-8"))
+                rec_f = json.loads((ws.attempt_dir("expRunA", "A_FAIL") / "receipt.json").read_text(encoding="utf-8"))
                 self.assertEqual(rec_f["state"], "failed")
         finally:
             server.shutdown()
             server.server_close()
+
+    def test_p1_round4_regressions_openai_jsonl_public_export_and_collect_env(self) -> None:
+        import importlib.util
+        import time as _time
+        from datetime import datetime, timedelta, timezone
+        from dcu_test_tools.adapters import import_openai_jsonl
+        from dcu_test_tools.validator import format_rfc3339_utc
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp = Path(tmpdir)
+            ws_dir = tmp / "runs"
+            ws = ExperimentWorkspace(ws_dir)
+            evaluate_plan(ws, "expO2", _base_plan_draft(cache_mode="cold", min_valid_pairs=1), confirm=True)
+
+            # 1. openai_jsonl + --evidence-dir WITH in-window env_runtime.json (mtime - duration_s + non-zero start_offset_ms)
+            ev_dir = tmp / "ev_o2"
+            ev_dir.mkdir()
+            cap_dt = datetime.now(timezone.utc) - timedelta(seconds=0.6)
+            (ev_dir / "env_runtime.json").write_text(
+                json.dumps(
+                    {
+                        "schema_version": 1,
+                        "mode": "in-window",
+                        "captured_at": format_rfc3339_utc(cap_dt),
+                        "host_fingerprint_hash": "sha256:host-o2",
+                        "image_digest": "sha256:img-o2",
+                        "clock_anchor": {
+                            "clock_domain_id": "sha256:host-o2:boot-o2",
+                            "host_id": "sha256:host-o2",
+                            "boot_id": "boot-o2",
+                            "monotonic_anchor_ns": 5_000_000_000,
+                            "utc_anchor": format_rfc3339_utc(cap_dt),
+                            "clock_uncertainty_ns": 5_000_000,
+                        },
+                        "accelerator": {"driver_version": "6.4.2", "clock_policy": "manual"},
+                        "cpu_env": {"cpu_model": "Generic-CPU", "scaling_governors": ["performance"], "numa_balancing": 0, "cgroup_cpu_max": "max 100000"},
+                    }
+                ),
+                encoding="utf-8",
+            )
+            # Line 0 is an error-only timeout row (tests multi-line auto-detect!), lines 1-2 have start_offset_ms >= 500.0
+            (ev_dir / "bench.jsonl").write_text(
+                "\n".join(
+                    [
+                        json.dumps({"id": "r0", "status": "timeout", "error": "ReadTimeout", "start_offset_ms": 500.0}),
+                        json.dumps(
+                            {
+                                "id": "r1",
+                                "status": "completed",
+                                "start_offset_ms": 500.0,
+                                "ttft_ms": 50.0,
+                                "e2e_ms": 2000.0,
+                                "usage": {"prompt_tokens": 256, "completion_tokens": 20, "prompt_tokens_details": {"cached_tokens": 0}},
+                            }
+                        ),
+                    ]
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+            p_imp = subprocess.run(
+                [sys.executable, str(CLI_SCRIPT), "import-bench", "expO2", "O02", "--workspace", str(ws_dir), "--evidence-dir", str(ev_dir)],
+                capture_output=True, text=True, check=False,
+            )
+            self.assertEqual(p_imp.returncode, EXIT_READY, p_imp.stdout + p_imp.stderr)
+            self.assertIn("自动加载", p_imp.stdout)
+            self.assertIn("env_runtime.json", p_imp.stdout)
+            met_o2 = json.loads((ws.attempt_dir("expO2", "O02") / "metrics.json").read_text(encoding="utf-8"))
+            man_o2 = json.loads((ws.attempt_dir("expO2", "O02") / "manifest.json").read_text(encoding="utf-8"))
+            self.assertEqual(met_o2["rejected_out_of_window_evidence"], [])
+            self.assertEqual(man_o2["fields"]["runtime.host"]["status"], "verified")
+
+            # 2. openai_jsonl missing e2e_ms on completed row MUST raise ValueError (refuse fabrication!)
+            bad_missing = tmp / "missing_e2e.jsonl"
+            bad_missing.write_text(
+                json.dumps({"id": "r1", "status": "completed", "ttft_ms": 50.0, "prompt_tokens": 100, "output_tokens": 100}) + "\n",
+                encoding="utf-8",
+            )
+            with self.assertRaises(ValueError):
+                import_openai_jsonl(bad_missing, tmp / "raw_bad1", run_attempt_id="B1")
+
+            # 3. openai_jsonl impossible ttft_ms > e2e_ms MUST raise ValueError
+            bad_ttft = tmp / "bad_ttft.jsonl"
+            bad_ttft.write_text(
+                json.dumps({"id": "r1", "status": "completed", "ttft_ms": 200.0, "e2e_ms": 100.0, "prompt_tokens": 100, "output_tokens": 20}) + "\n",
+                encoding="utf-8",
+            )
+            with self.assertRaises(ValueError):
+                import_openai_jsonl(bad_ttft, tmp / "raw_bad2", run_attempt_id="B2")
+
+            # 4. openai_jsonl "cached_tokens": null MUST NOT shadow nested usage.prompt_tokens_details.cached_tokens=512
+            ws.create_attempt("expO2", "O03", initial_state="running")
+            null_shadow = tmp / "null_shadow.jsonl"
+            null_shadow.write_text(
+                json.dumps(
+                    {
+                        "id": "r1",
+                        "status": "completed",
+                        "ttft_ms": 50.0,
+                        "e2e_ms": 500.0,
+                        "cached_tokens": None,
+                        "usage": {"prompt_tokens": 1024, "completion_tokens": 20, "prompt_tokens_details": {"cached_tokens": 512}},
+                    }
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+            imp_ns = import_openai_jsonl(null_shadow, ws.attempt_dir("expO2", "O03") / "raw", run_attempt_id="O03")
+            ws.update_receipt("expO2", "O03", state="completed", clock_anchor=imp_ns["clock_anchor"])
+            aud_ns = audit_attempt(ws, "expO2", "O03")
+            self.assertEqual(aud_ns["metrics"]["cache_audit"]["status"], "FAIL")
+
+            # 5. --public-export MUST redact private bundle_id & internal registry URLs in BOTH comparison.json and comparison.md
+            d_pa = _base_plan_draft(min_valid_pairs=1)
+            d_pa["required_rule_bundles"] = [{"bundle_id": "canary-private-site-bundle-999", "min_version": "1.0.0"}]
+            evaluate_plan(ws, "expPubA", d_pa, confirm=True)
+            _seed_attempt(ws, "expPubA", "PA1", wall_seconds=10.0, image_digest="harbor.secret.internal:8443/team-alpha/vllm-dcu:v1")
+
+            d_pb = _base_plan_draft(single_run_baseline=False, min_valid_pairs=1)
+            evaluate_plan(ws, "expPubB", d_pb, from_exp_id="expPubA", confirm=True)
+            _seed_attempt(ws, "expPubB", "PB1", wall_seconds=9.0, image_digest="harbor.secret.internal:8443/team-alpha/vllm-dcu:v2")
+
+            p_pub = subprocess.run(
+                [sys.executable, str(CLI_SCRIPT), "report", "expPubB", "--workspace", str(ws_dir), "--public-export"],
+                capture_output=True, text=True, check=False,
+            )
+            self.assertNotIn("canary-private-site-bundle-999", p_pub.stdout)
+            self.assertNotIn("harbor.secret.internal", p_pub.stdout)
+            self.assertNotIn("team-alpha", p_pub.stdout)
+            self.assertIn("[redacted_in_public_export]", p_pub.stdout)
+
+            p_pub_json = subprocess.run(
+                [sys.executable, str(CLI_SCRIPT), "report", "expPubB", "--workspace", str(ws_dir), "--public-export", "--json"],
+                capture_output=True, text=True, check=False,
+            )
+            for canary in ("canary-private-site-bundle-999", "harbor.secret.internal", "team-alpha"):
+                self.assertNotIn(canary, p_pub_json.stdout)
+            comp_dirs = list((ws_dir / "comparisons").glob("expPubA--expPubB-*pub-*"))
+            self.assertTrue(comp_dirs)
+            for fname in ("comparison.json", "comparison.md"):
+                body = (comp_dirs[0] / fname).read_text(encoding="utf-8")
+                for canary in ("canary-private-site-bundle-999", "harbor.secret.internal", "team-alpha"):
+                    self.assertNotIn(canary, body, f"{canary} leaked into {fname}")
+
+            # 6. collect_env.py: combined cgroup v1 'cpu,cpuacct' fallback & --sample-interval-sec > 1.0 under --stop-file
+            spec = importlib.util.spec_from_file_location("collect_env_r4", COLLECT_ENV_SCRIPT)
+            assert spec is not None and spec.loader is not None
+            ce = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(ce)
+
+            cg_root = tmp / "cg_comb"
+            (cg_root / "proc" / "self").mkdir(parents=True)
+            (cg_root / "proc" / "self" / "cgroup").write_text("5:cpu,cpuacct:/kubepods/pod1\n", encoding="utf-8")
+            (cg_root / "sys" / "fs" / "cgroup" / "cpu,cpuacct" / "kubepods" / "pod1").mkdir(parents=True)
+            (cg_root / "sys" / "fs" / "cgroup" / "cpu,cpuacct" / "kubepods" / "pod1" / "cpu.cfs_quota_us").write_text("400000\n", encoding="utf-8")
+            (cg_root / "sys" / "fs" / "cgroup" / "cpu,cpuacct" / "kubepods" / "pod1" / "cpu.cfs_period_us").write_text("100000\n", encoding="utf-8")
+            cpu_env = ce._collect_cpu_env(cg_root, {})
+            self.assertEqual(cpu_env["cgroup_cpu_max"], "400000 100000")
+
+            # Verify --sample-interval-sec 1.4 under --stop-file is NOT clamped to 1.0s
+            (cg_root / "proc" / "stat").write_text("cpu 100 0 20 880 0 0 0 0\n", encoding="utf-8")
+            sf = tmp / "stop_iv"
+            csv_iv = tmp / "iv.csv"
+            import threading
+
+            def _stop_later() -> None:
+                _time.sleep(1.15)
+                sf.write_text("stop\n", encoding="utf-8")
+
+            th = threading.Thread(target=_stop_later, daemon=True)
+            th.start()
+            n_rows = ce.sample_cpu_telemetry_csv(
+                csv_iv,
+                boot_id="b1",
+                root=cg_root,
+                mock_mode=True,
+                duration_s=1.0,
+                interval_s=1.4,
+                stop_file=sf,
+            )
+            th.join()
+            # If interval_s=1.4 were clamped to 1.0s, 1.15s would have emitted 2 rows (at 1.0s + stop); unclamped emits 1!
+            self.assertEqual(n_rows, 1)
+
+            # Verify nvidia-smi multi-GPU pstate aggregation (not just GPU 0)
+            from unittest import mock
+
+            with mock.patch.object(ce.shutil, "which", side_effect=lambda name: "/usr/bin/nvidia-smi" if name == "nvidia-smi" else None), \
+                 mock.patch.object(ce, "_run_cmd_text", return_value="550.54, Generic-GPU, 96.00.01, P0\n550.54, Generic-GPU, 96.00.01, P8\n"):
+                acc = ce._collect_accelerator(False, cg_root, False)
+            self.assertEqual(acc["device_count"], 2)
+            self.assertEqual(acc["clock_policy"], "P0,P8")
 
 
 if __name__ == "__main__":

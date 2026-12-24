@@ -31,20 +31,22 @@ python dcu_tools.py plan exp-b --from exp-a \
 
 ### 第 2 步：执行并导入压测（`run` 一键包装 或 `import-bench --evidence-dir`）
 
-**方式 A（推荐一键包装 `run`）**：自动在压测前后抓 `/metrics`、后台按 1Hz 采样宿主机 + 压测进程/服务进程线程级 CPU 与 cgroup 遥测、抓取窗内 `env_runtime.json` 并完成导入审计（默认正式获胜门槛要求至少 **2 轮同向有效配对** 且中位变化 `>= 1.0%`）：
+**方式 A（推荐一键包装 `run`）**：自动在压测前后抓 `/metrics`、后台按 1Hz 采样宿主机 + 单进程线程级 CPU（`/proc/<pid>/task/*`，不含独立多进程 worker）与 cgroup 遥测、抓取窗内 `env_runtime.json` 并完成导入审计（默认正式获胜门槛要求至少 **2 轮同向有效配对** 且中位变化 `>= 1.0%`；正式单因素对比时基线与候选须保持同镜像，除非在计划中显式声明 `intended_variables`）：
 
 ```bash
-# 基线两轮（A01 / A02）与候选两轮（B01 / B02）各一条命令完成
+# 基线两轮（A01 / A02）与候选两轮（B01 / B02）各一条命令完成（以 A01 / B01 为例，按同法各跑第二轮 A02 / B02）
 python dcu_tools.py run exp-a A01 --metrics-url http://127.0.0.1:8000/metrics \
-  --server-log server_a.log --image-digest sha256:img-a -- \
+  --server-log server_a.log --image-digest sha256:img-v1 -- \
   vllm bench serve --model Qwen/Qwen2.5-7B-Instruct --save-result --save-detailed --result-filename a01.json
 
 python dcu_tools.py run exp-b B01 --metrics-url http://127.0.0.1:8000/metrics \
-  --server-log server_b.log --image-digest sha256:img-b -- \
+  --server-log server_b.log --image-digest sha256:img-v1 -- \
   vllm bench serve --model Qwen/Qwen2.5-7B-Instruct --save-result --save-detailed --result-filename b01.json
 ```
 
-**方式 B（离线批量导入 `import-bench --evidence-dir`）**：如果已在远端跑完压测，把 `bench.json`（或 `sglang.jsonl` / OpenAI 逐请求 JSONL）、`metrics_before.prom`、`metrics_after.prom`、`server.log`、`env_runtime.json`、`cpu_telemetry.csv` 放进同一目录即可一条命令导入（跨时区导入可显式传 `--date-tz +08:00`）：
+**方式 B（离线批量导入 `import-bench --evidence-dir`）**：如果已在远端跑完压测，把以下约定命名的证据文件放进同一目录即可一条命令自动发现并导入（跨时区导入可显式传 `--date-tz +08:00`）：
+- 压测明细（按优先顺序自动匹配其一）：`bench.json`、`bench.jsonl`、`result.json`、`vllm.json`、`sglang.jsonl`、`requests_log.jsonl`
+- 附加运行期证据（按存在情况自动加载）：`metrics_before.prom`/`.txt`、`metrics_after.prom`/`.txt`、`server.log`、`env_runtime.json`、`cpu_telemetry.csv`
 
 ```bash
 python dcu_tools.py import-bench exp-a A01 --evidence-dir ./ev_a01

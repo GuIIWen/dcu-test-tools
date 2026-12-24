@@ -17,6 +17,7 @@ from __future__ import annotations
 import copy
 import json
 import math
+import re
 import subprocess
 import sys
 from pathlib import Path
@@ -33,6 +34,41 @@ from .spec import (
 )
 from .validator import check_target_thresholds, validate_evidence_cases, validate_manifest
 from .workspace import ExperimentWorkspace, WorkspaceConflictError, atomic_write_json, exclusive_write_json, read_json, rel_to_root
+
+
+_PUBLIC_URL_RE = re.compile(r"https?://[^\s,;)）\"'`]+")
+_PUBLIC_REG_RE = re.compile(r"\b[a-zA-Z0-9._-]+\.[a-zA-Z]{2,}(?::\d+)?/[a-zA-Z0-9._/@:-]+")
+_PUBLIC_PRIV_IP_RE = re.compile(r"\b(?:10\.\d{1,3}\.\d{1,3}\.\d{1,3}|192\.168\.\d{1,3}\.\d{1,3}|172\.(?:1[6-9]|2\d|3[0-1])\.\d{1,3}\.\d{1,3})\b")
+_PUBLIC_PATH_RE = re.compile(r"(?<![\w.:])/(?:home|public|data|work|mnt|opt|srv|root|var)/[^\s,;)）\"'`]+")
+
+
+def _sanitize_public_text(text: str, private_bundle_ids: Sequence[str] = ()) -> str:
+    """Redact private rule bundle IDs, internal registries, private IPs, and host paths for --public-export."""
+    for prefix in (
+        "runtime.image_digest（镜像摘要）:",
+        "runtime.host（主机不一致）:",
+        "model.name（未计划的模型差异）:",
+    ):
+        if text.startswith(prefix):
+            return f"{prefix} [redacted_in_public_export]"
+    out = text
+    for bid in sorted(set(private_bundle_ids), key=len, reverse=True):
+        if bid and bid != "dcu-test-tools-generic":
+            out = out.replace(bid, "[private_rule_bundle]")
+    out = _PUBLIC_URL_RE.sub("[redacted_url]", out)
+    out = _PUBLIC_REG_RE.sub("[redacted_registry]", out)
+    out = _PUBLIC_PRIV_IP_RE.sub("[redacted_ip]", out)
+    out = _PUBLIC_PATH_RE.sub("[redacted_path]", out)
+    return out
+
+
+def _sanitize_public_list(items: Sequence[str], private_bundle_ids: Sequence[str] = ()) -> List[str]:
+    seen: List[str] = []
+    for item in items:
+        red = _sanitize_public_text(str(item), private_bundle_ids)
+        if red not in seen:
+            seen.append(red)
+    return seen
 
 
 def _median(values: Sequence[float]) -> Optional[float]:
@@ -765,8 +801,17 @@ def compare_experiments(
     cdir = ws.create_comparison_dir(comparison_id)
 
     # Read frozen stability policy from the candidate experiment's plan
+    first_exp_a = slots[0]["baseline_exp_id"]
     first_exp_b = slots[0]["candidate_exp_id"]
+    plan_a_top, _, _ = ws.verify_frozen_plan(first_exp_a)
     plan_b, _, _ = ws.verify_frozen_plan(first_exp_b)
+    private_bundle_ids: List[str] = []
+    for pl in (plan_a_top, plan_b):
+        for req in pl.get("required_rule_bundles") or []:
+            if isinstance(req, Mapping) and req.get("bundle_id"):
+                bid = str(req["bundle_id"])
+                if bid != "dcu-test-tools-generic":
+                    private_bundle_ids.append(bid)
     stab_policy = plan_b.get("stability_policy") or {}
     min_valid_pairs = int(stab_policy.get("min_valid_pairs", DEFAULT_MIN_VALID_PAIRS))
     min_effect_pct = float(stab_policy.get("min_effect_pct", DEFAULT_MIN_EFFECT_PCT))
@@ -910,6 +955,11 @@ def compare_experiments(
         if msg not in all_retest:
             all_retest.append(msg)
 
+    if public_export:
+        all_obs_changes = _sanitize_public_list(all_obs_changes, private_bundle_ids)
+        all_missing = _sanitize_public_list(all_missing, private_bundle_ids)
+        all_retest = _sanitize_public_list(all_retest, private_bundle_ids)
+
     pm_name = pair_results[0]["primary_metric"] or "unknown_metric"
     win_name = pair_results[0]["window"] or "full"
 
@@ -943,7 +993,7 @@ def compare_experiments(
                 "candidate_run_id": p["candidate_run_id"],
                 "improved_delta_pct": p["improved_delta_pct"],
                 "pair_valid": p["pair_valid"],
-                "exclusion_reasons": p["exclusion_reasons"],
+                "exclusion_reasons": _sanitize_public_list(p["exclusion_reasons"], private_bundle_ids),
                 "verdict_status": p["verdict_status"],
             }
             for p in pair_results

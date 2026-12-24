@@ -7,7 +7,8 @@
 - **严格白名单**：绝不导出完整环境变量、敏感启动命令或原始 `docker inspect`；主机名以短哈希输出。
 - **区分预检与运行窗**：
   - `--mode preflight`：占卡前预检专用（喂给 `dcu_tools.py preflight`），**不得冒充运行期 `verified` 证据**；
-  - `--mode in-window`：压测运行窗内复采，携带 `clock_anchor`（`boot_id` + 单调时钟与 UTC 锚点），并可同时采样 `/proc/stat` 与 cgroup `cpu.stat` 生成 `cpu_telemetry.csv`。
+  - `--mode in-window`：压测运行窗内复采，携带微秒级 `clock_anchor`（`boot_id` + 单调时钟与 UTC 锚点），并可同时采样 `/proc/stat` 与 cgroup v1/v2 `cpu.stat` 生成 `cpu_telemetry.csv`。
+  - `--client-pid` / `--server-pid` 仅采样该单进程内的线程 CPU（`/proc/<pid>/task/*`），不包含独立多进程 worker 子进程。
 
 ## 常用命令
 

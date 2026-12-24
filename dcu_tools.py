@@ -29,6 +29,7 @@ import re
 import shutil
 import subprocess
 import sys
+import urllib.error
 import urllib.request
 from datetime import datetime, timezone
 from pathlib import Path
@@ -431,6 +432,8 @@ def _cmd_import_bench(args: argparse.Namespace) -> int:
         raise
 
     aud = audit_attempt(ws, args.exp_id, args.attempt_id)
+    rejected_oow = list(aud["metrics"].get("rejected_out_of_window_evidence") or [])
+    loaded_files = [p.name for k, p in paths.items() if p is not None]
     summary = {
         "exp_id": args.exp_id,
         "attempt_id": args.attempt_id,
@@ -441,18 +444,25 @@ def _cmd_import_bench(args: argparse.Namespace) -> int:
         "cache_status": aud["metrics"]["cache_audit"]["status"],
         "output_token_throughput": aud["metrics"]["windows"]["full"]["output_token_throughput"],
         "success_rate": aud["metrics"]["windows"]["full"]["success_rate"],
+        "rejected_out_of_window_evidence": rejected_oow,
+        "loaded_files": loaded_files,
         "attempt_dir": str(adir),
     }
     if args.json:
         _print_json(summary)
     else:
         sys.stdout.write(f"已导入并完成单轮审计：{args.exp_id}/{args.attempt_id}（来源：{res['source_kind']}）\n")
+        if args.evidence_dir:
+            sys.stdout.write(f"- 已从 {args.evidence_dir} 自动加载：{', '.join(loaded_files)}\n")
         sys.stdout.write(
             f"- 请求数：{res['request_rows']} / {res['submitted_count']}，成功率：{summary['success_rate']}，整批输出吞吐：{summary['output_token_throughput']} tok/s\n"
         )
         sys.stdout.write(
             f"- 测量状态：{summary['measurement_status']}，缓存审计：{summary['cache_status']}\n"
         )
+        if rejected_oow:
+            for item in rejected_oow:
+                sys.stderr.write(f"警告：以下环境快照因不在压测时间窗内已被拒收：{item}\n")
         missing_opt: List[str] = []
         if not paths["env_runtime"]:
             missing_opt.append("--env-runtime <env_runtime.json>")
@@ -498,6 +508,31 @@ def _fetch_metrics_snapshot(url: str, dest: Path, timeout: float = 10.0) -> None
     dest.write_bytes(data)
 
 
+def _stop_process_cleanly(proc: Optional[subprocess.Popen], stop_file: Optional[Path] = None) -> None:
+    if proc is None:
+        return
+    if stop_file is not None:
+        try:
+            stop_file.write_text("stop\n", encoding="utf-8")
+        except OSError:
+            pass
+    if proc.poll() is None:
+        try:
+            proc.wait(timeout=10)
+        except subprocess.TimeoutExpired:
+            proc.terminate()
+            try:
+                proc.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.wait(timeout=3)
+    if stop_file is not None:
+        try:
+            stop_file.unlink()
+        except OSError:
+            pass
+
+
 def _cmd_run(args: argparse.Namespace) -> int:
     """P1 one-command wrapper: captures pre/post /metrics, in-window env & 1Hz CPU telemetry, runs bench, imports & audits."""
     bench_cmd = list(args.bench_cmd)
@@ -505,6 +540,8 @@ def _cmd_run(args: argparse.Namespace) -> int:
         bench_cmd = bench_cmd[1:]
     if not bench_cmd:
         raise ValueError("请在 `--` 之后提供实际要执行的压测命令（如 `-- vllm bench serve ...`）。")
+    if args.sample_interval_sec <= 0:
+        raise ValueError(f"--sample-interval-sec 必须大于 0，收到 {args.sample_interval_sec!r}")
 
     result_path = Path(args.result_file) if args.result_file else _detect_result_file_from_cmd(bench_cmd)
     if result_path is None:
@@ -513,6 +550,10 @@ def _cmd_run(args: argparse.Namespace) -> int:
             "或在压测命令中使用 `--result-filename` / `--output-file`。"
         )
 
+    server_log_path: Optional[Path] = Path(args.server_log) if args.server_log else None
+    if server_log_path is not None and not server_log_path.is_file():
+        raise FileNotFoundError(f"指定的 --server-log 文件不存在：{server_log_path}")
+
     ws = ExperimentWorkspace(Path(args.workspace))
     ws.verify_frozen_plan(args.exp_id)
     adir = ws.create_attempt(args.exp_id, args.attempt_id, initial_state="running")
@@ -520,149 +561,220 @@ def _cmd_run(args: argparse.Namespace) -> int:
 
     metrics_before: Optional[Path] = None
     metrics_after: Optional[Path] = None
-    if args.metrics_url:
-        metrics_before = raw_dir / "metrics_before.prom"
-        _fetch_metrics_snapshot(args.metrics_url, metrics_before)
-
     env_rt_path = adir / "env_runtime.json"
     cpu_csv_path = raw_dir / "cpu_telemetry.csv"
     stop_file = adir / ".cpu_sampler.stop"
+    ce_stderr_path = adir / "collect_env.stderr.log"
 
-    run_start_iso = format_rfc3339_utc(datetime.now(timezone.utc))
-    bench_proc = subprocess.Popen(bench_cmd)
+    bench_proc: Optional[subprocess.Popen] = None
+    ce_proc: Optional[subprocess.Popen] = None
+    ce_err_handle = None
+    bench_started = False
+    attempt_terminal = False
+    warnings_list: List[str] = []
 
-    # Launch background in-window collect_env + continuous 1Hz CPU/thread telemetry sampler
-    ce_cmd: List[str] = [
-        sys.executable,
-        str(COLLECT_ENV_SCRIPT),
-        "--mode",
-        "in-window",
-        "--client-pid",
-        str(bench_proc.pid),
-        "--sample-interval-sec",
-        str(args.sample_interval_sec),
-        "--cpu-telemetry-out",
-        str(cpu_csv_path),
-        "--stop-file",
-        str(stop_file),
-        "--out",
-        str(env_rt_path),
-    ]
-    if args.server_pid is not None:
-        ce_cmd.extend(["--server-pid", str(args.server_pid)])
-    if args.image_digest:
-        ce_cmd.extend(["--image-digest", args.image_digest])
-    if args.clock_policy:
-        ce_cmd.extend(["--clock-policy", args.clock_policy])
-    if args.mock_root:
-        ce_cmd.extend(["--mock-root", args.mock_root])
-    if args.probe_only:
-        ce_cmd.append("--probe-only")
-
-    ce_proc = subprocess.Popen(ce_cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
-    bench_rc = bench_proc.wait()
-
-    # Signal background CPU sampler to flush & exit cleanly
-    stop_file.write_text("stop\n", encoding="utf-8")
     try:
-        ce_proc.wait(timeout=10)
-    except subprocess.TimeoutExpired:
-        ce_proc.terminate()
-        ce_proc.wait(timeout=5)
-    try:
-        stop_file.unlink()
-    except OSError:
-        pass
+        if args.metrics_url:
+            metrics_before = raw_dir / "metrics_before.prom"
+            _fetch_metrics_snapshot(args.metrics_url, metrics_before)
 
-    if args.metrics_url:
-        metrics_after = raw_dir / "metrics_after.prom"
-        try:
-            _fetch_metrics_snapshot(args.metrics_url, metrics_after)
-        except Exception:
-            metrics_after = None
+        run_start_iso = format_rfc3339_utc(datetime.now(timezone.utc))
+        bench_proc = subprocess.Popen(bench_cmd)
+        bench_started = True
 
-    if bench_rc != 0:
+        # Launch background in-window collect_env + continuous 1Hz CPU/thread telemetry sampler
+        ce_cmd: List[str] = [
+            sys.executable,
+            str(COLLECT_ENV_SCRIPT),
+            "--mode",
+            "in-window",
+            "--client-pid",
+            str(bench_proc.pid),
+            "--sample-interval-sec",
+            str(args.sample_interval_sec),
+            "--cpu-telemetry-out",
+            str(cpu_csv_path),
+            "--stop-file",
+            str(stop_file),
+            "--out",
+            str(env_rt_path),
+        ]
+        if args.server_pid is not None:
+            ce_cmd.extend(["--server-pid", str(args.server_pid)])
+        if args.image_digest:
+            ce_cmd.extend(["--image-digest", args.image_digest])
+        if args.clock_policy:
+            ce_cmd.extend(["--clock-policy", args.clock_policy])
+        if args.mock_root:
+            ce_cmd.extend(["--mock-root", args.mock_root])
+        if args.probe_only:
+            ce_cmd.append("--probe-only")
+
+        ce_err_handle = ce_stderr_path.open("wb")
+        ce_proc = subprocess.Popen(ce_cmd, stdout=subprocess.DEVNULL, stderr=ce_err_handle)
+        bench_rc = bench_proc.wait()
+        run_end_iso = format_rfc3339_utc(datetime.now(timezone.utc))
+
+        _stop_process_cleanly(ce_proc, stop_file)
+        if ce_err_handle is not None:
+            try:
+                ce_err_handle.close()
+            except OSError:
+                pass
+            ce_err_handle = None
+        if ce_proc.returncode not in (0, None):
+            warnings_list.append(f"后台环境/CPU 采集进程退出码异常：{ce_proc.returncode}（详见 {ce_stderr_path.name}）")
+        ce_proc = None
+
+        if args.metrics_url:
+            metrics_after = raw_dir / "metrics_after.prom"
+            try:
+                _fetch_metrics_snapshot(args.metrics_url, metrics_after)
+            except Exception as exc:
+                metrics_after = None
+                warnings_list.append(f"压测结束后抓取 --metrics-url 失败，未生成 /metrics 差值：{exc}")
+
+        if bench_rc != 0:
+            ws.update_receipt(
+                args.exp_id,
+                args.attempt_id,
+                state="failed",
+                terminal_error=f"benchmark command exited with code {bench_rc}",
+            )
+            attempt_terminal = True
+            if args.json:
+                _print_json(
+                    {
+                        "exp_id": args.exp_id,
+                        "attempt_id": args.attempt_id,
+                        "state": "failed",
+                        "benchmark_exit_code": bench_rc,
+                        "warnings": warnings_list,
+                    }
+                )
+            else:
+                sys.stderr.write(
+                    f"压测命令执行失败（退出码 {bench_rc}），已记录失败残片：{args.exp_id}/{args.attempt_id}\n"
+                )
+                for w in warnings_list:
+                    sys.stderr.write(f"警告：{w}\n")
+            return EXIT_FAIL
+
+        if not result_path.is_file():
+            ws.update_receipt(
+                args.exp_id,
+                args.attempt_id,
+                state="failed",
+                terminal_error=f"expected benchmark output file not found: {result_path}",
+            )
+            attempt_terminal = True
+            raise FileNotFoundError(f"压测命令退出码为 0，但未生成预期的结果文件：{result_path}")
+
+        env_clock_anchor: Optional[Mapping[str, Any]] = None
+        if env_rt_path.is_file():
+            env_obj = read_json(env_rt_path)
+            if isinstance(env_obj, Mapping) and isinstance(env_obj.get("clock_anchor"), Mapping):
+                env_clock_anchor = env_obj["clock_anchor"]
+
+        res = import_official_bench_serving(
+            result_path,
+            raw_dir,
+            run_attempt_id=args.attempt_id,
+            source_kind=args.kind,
+            metrics_before_path=metrics_before,
+            metrics_after_path=metrics_after,
+            utc_end_override=run_end_iso,
+            min_start_utc=run_start_iso,
+            env_runtime_clock_anchor=env_clock_anchor,
+        )
+        if server_log_path is not None:
+            shutil.copyfile(server_log_path, raw_dir / "server.log")
+
         ws.update_receipt(
             args.exp_id,
             args.attempt_id,
-            state="failed",
-            terminal_error=f"benchmark command exited with code {bench_rc}",
+            state="completed",
+            clock_anchor=res["clock_anchor"],
         )
+        attempt_terminal = True
+        aud = audit_attempt(ws, args.exp_id, args.attempt_id)
+        rejected_oow = list(aud["metrics"].get("rejected_out_of_window_evidence") or [])
+        if rejected_oow:
+            for item in rejected_oow:
+                warnings_list.append(f"窗外环境快照已拒收：{item}")
+        summary = {
+            "exp_id": args.exp_id,
+            "attempt_id": args.attempt_id,
+            "state": "completed",
+            "source_kind": res["source_kind"],
+            "submitted_count": res["submitted_count"],
+            "request_rows": res["request_rows"],
+            "measurement_status": aud["metrics"]["measurement_status"],
+            "cache_status": aud["metrics"]["cache_audit"]["status"],
+            "cpu_status": aud["metrics"]["cpu_health"]["status"],
+            "output_token_throughput": aud["metrics"]["windows"]["full"]["output_token_throughput"],
+            "success_rate": aud["metrics"]["windows"]["full"]["success_rate"],
+            "rejected_out_of_window_evidence": rejected_oow,
+            "warnings": warnings_list,
+            "attempt_dir": str(adir),
+        }
         if args.json:
-            _print_json(
-                {
-                    "exp_id": args.exp_id,
-                    "attempt_id": args.attempt_id,
-                    "state": "failed",
-                    "benchmark_exit_code": bench_rc,
-                }
-            )
+            _print_json(summary)
         else:
-            sys.stderr.write(
-                f"压测命令执行失败（退出码 {bench_rc}），已记录失败残片：{args.exp_id}/{args.attempt_id}\n"
+            sys.stdout.write(f"一键压测、采集与单轮审计完成：{args.exp_id}/{args.attempt_id}\n")
+            sys.stdout.write(
+                f"- 请求数：{res['request_rows']} / {res['submitted_count']}，成功率：{summary['success_rate']}，整批输出吞吐：{summary['output_token_throughput']} tok/s\n"
             )
-        return EXIT_FAIL
-
-    if not result_path.is_file():
-        ws.update_receipt(
-            args.exp_id,
-            args.attempt_id,
-            state="failed",
-            terminal_error=f"expected benchmark output file not found: {result_path}",
-        )
-        raise FileNotFoundError(f"压测命令退出码为 0，但未生成预期的结果文件：{result_path}")
-
-    env_clock_anchor: Optional[Mapping[str, Any]] = None
-    if env_rt_path.is_file():
-        env_obj = read_json(env_rt_path)
-        if isinstance(env_obj, Mapping) and isinstance(env_obj.get("clock_anchor"), Mapping):
-            env_clock_anchor = env_obj["clock_anchor"]
-
-    res = import_official_bench_serving(
-        result_path,
-        raw_dir,
-        run_attempt_id=args.attempt_id,
-        source_kind=args.kind,
-        metrics_before_path=metrics_before,
-        metrics_after_path=metrics_after,
-        utc_start_override=run_start_iso,
-        env_runtime_clock_anchor=env_clock_anchor,
-    )
-    if args.server_log:
-        shutil.copyfile(Path(args.server_log), raw_dir / "server.log")
-
-    ws.update_receipt(
-        args.exp_id,
-        args.attempt_id,
-        state="completed",
-        clock_anchor=res["clock_anchor"],
-    )
-    aud = audit_attempt(ws, args.exp_id, args.attempt_id)
-    summary = {
-        "exp_id": args.exp_id,
-        "attempt_id": args.attempt_id,
-        "state": "completed",
-        "source_kind": res["source_kind"],
-        "submitted_count": res["submitted_count"],
-        "request_rows": res["request_rows"],
-        "measurement_status": aud["metrics"]["measurement_status"],
-        "cache_status": aud["metrics"]["cache_audit"]["status"],
-        "cpu_status": aud["metrics"]["cpu_health"]["status"],
-        "output_token_throughput": aud["metrics"]["windows"]["full"]["output_token_throughput"],
-        "success_rate": aud["metrics"]["windows"]["full"]["success_rate"],
-        "attempt_dir": str(adir),
-    }
-    if args.json:
-        _print_json(summary)
-    else:
-        sys.stdout.write(f"一键压测、采集与单轮审计完成：{args.exp_id}/{args.attempt_id}\n")
-        sys.stdout.write(
-            f"- 请求数：{res['request_rows']} / {res['submitted_count']}，成功率：{summary['success_rate']}，整批输出吞吐：{summary['output_token_throughput']} tok/s\n"
-        )
-        sys.stdout.write(
-            f"- 测量状态：{summary['measurement_status']}，缓存审计：{summary['cache_status']}，CPU 遥测：{summary['cpu_status']}\n"
-        )
-    return EXIT_READY
+            sys.stdout.write(
+                f"- 测量状态：{summary['measurement_status']}，缓存审计：{summary['cache_status']}，CPU 遥测：{summary['cpu_status']}\n"
+            )
+            for w in warnings_list:
+                sys.stderr.write(f"警告：{w}\n")
+        return EXIT_READY
+    except KeyboardInterrupt:
+        _stop_process_cleanly(bench_proc)
+        _stop_process_cleanly(ce_proc, stop_file)
+        if not attempt_terminal and adir.is_dir():
+            if bench_started:
+                ws.update_receipt(
+                    args.exp_id,
+                    args.attempt_id,
+                    state="aborted",
+                    terminal_error="interrupted by user (KeyboardInterrupt)",
+                )
+            else:
+                shutil.rmtree(adir, ignore_errors=True)
+            attempt_terminal = True
+        sys.stderr.write("压测已被用户中断，已清理后台采样进程并记录状态。\n")
+        return 130
+    except Exception as exc:
+        _stop_process_cleanly(bench_proc)
+        _stop_process_cleanly(ce_proc, stop_file)
+        if not attempt_terminal and adir.is_dir():
+            if not bench_started:
+                shutil.rmtree(adir, ignore_errors=True)
+            else:
+                ws.update_receipt(
+                    args.exp_id,
+                    args.attempt_id,
+                    state="failed",
+                    terminal_error=f"{type(exc).__name__}: {exc}",
+                )
+            attempt_terminal = True
+        raise
+    finally:
+        _stop_process_cleanly(ce_proc, stop_file)
+        if ce_err_handle is not None:
+            try:
+                ce_err_handle.close()
+            except OSError:
+                pass
+        if ce_stderr_path.is_file():
+            try:
+                if ce_stderr_path.stat().st_size == 0:
+                    ce_stderr_path.unlink()
+            except OSError:
+                pass
 
 
 def _cmd_audit(args: argparse.Namespace) -> int:
@@ -957,7 +1069,20 @@ def build_parser() -> argparse.ArgumentParser:
     sp_plan.set_defaults(func=_cmd_plan)
 
     # run (P1 one-command wrapper)
-    sp_run = sub.add_parser("run", help="一键压测包装：同步抓取 /metrics、窗内环境与 1Hz CPU 遥测并自动导入审计")
+    sp_run = sub.add_parser(
+        "run",
+        usage="dcu_tools.py run exp_id attempt_id [options] -- <压测命令 ...>",
+        help="一键压测包装：同步抓取 /metrics、窗内环境与 1Hz CPU 遥测并自动导入审计",
+        epilog=(
+            "示例：\n"
+            "  python dcu_tools.py run exp-a A01 --metrics-url http://127.0.0.1:8000/metrics "
+            "--server-log server.log --image-digest sha256:img-v1 -- "
+            "vllm bench serve --model Qwen/Qwen2.5-7B-Instruct --save-result --save-detailed --result-filename a01.json\n\n"
+            "说明：--server-pid 与自动追踪的客户端 PID 仅采样该单进程内的线程 CPU（/proc/<pid>/task/*），"
+            "不包含独立多进程 worker 子进程。"
+        ),
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+    )
     sp_run.add_argument("exp_id", help="实验 ID（须已冻结计划）")
     sp_run.add_argument("attempt_id", help="本次压测轮次 ID（如 A01 / B01）")
     sp_run.add_argument("--workspace", default=".dcu-runs", help="工作区根目录")
@@ -965,7 +1090,7 @@ def build_parser() -> argparse.ArgumentParser:
     sp_run.add_argument("--kind", choices=("auto", "vllm_bench_serve", "sglang_bench_serving", "openai_jsonl"), default="auto")
     sp_run.add_argument("--metrics-url", default=None, help="推理服务 /metrics 地址（自动在压测前后抓取）")
     sp_run.add_argument("--server-log", default=None, help="推理服务 server.log 路径")
-    sp_run.add_argument("--server-pid", type=int, default=None, help="可选推理服务 PID（采集 server_top_thread_cpu_pct）")
+    sp_run.add_argument("--server-pid", type=int, default=None, help="可选推理服务主进程 PID（采样该单进程内线程 CPU，不含独立子进程）")
     sp_run.add_argument("--image-digest", default=None, help="可选容器镜像摘要")
     sp_run.add_argument("--clock-policy", default=None, help="可选加速卡频率策略覆盖")
     sp_run.add_argument("--sample-interval-sec", type=float, default=1.0, help="后台 CPU 遥测采样周期（秒，默认 1.0）")
@@ -1081,11 +1206,11 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         else:
             sys.stderr.write(f"冲突（CONFLICT，退出码 4）：{exc}\n")
         return EXIT_CONFLICT
-    except (FileNotFoundError, ValueError, json.JSONDecodeError) as exc:
+    except (FileNotFoundError, ValueError, json.JSONDecodeError, urllib.error.URLError, OSError) as exc:
         if want_json:
             _print_json({"state": "ERROR", "exit_code": EXIT_FAIL, "error": str(exc)})
         else:
-            sys.stderr.write(f"参数或文件错误：{exc}\n")
+            sys.stderr.write(f"参数、文件或网络错误：{exc}\n")
         return EXIT_FAIL
 
 

@@ -19,9 +19,11 @@ import os
 import platform
 import re
 import shutil
+import signal
 import socket
 import subprocess
 import sys
+import threading
 import time
 from datetime import datetime, timezone
 from pathlib import Path
@@ -53,7 +55,14 @@ def _monotonic_ns() -> int:
 
 
 def _utc_now_rfc3339() -> str:
-    return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
+
+
+def _atomic_write_text(path: Path, text: str) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path = path.with_name("{0}.tmp.{1}.{2}".format(path.name, os.getpid(), threading.get_ident()))
+    tmp_path.write_bytes(text.encode("utf-8"))
+    os.replace(str(tmp_path), str(path))
 
 
 def _read_text(path: Path) -> Optional[str]:
@@ -91,9 +100,11 @@ def _resolve_cgroup_dirs(root: Path) -> Dict[str, Path]:
         else:
             for sub in subsys.split(","):
                 if sub in ("cpu", "cpuset", "memory"):
-                    cand = (base / sub / rel_path) if rel_path else (base / sub)
-                    if cand.is_dir():
-                        dirs[sub] = cand
+                    for mount_name in (sub, subsys):
+                        cand = (base / mount_name / rel_path) if rel_path else (base / mount_name)
+                        if cand.is_dir():
+                            dirs[sub] = cand
+                            break
     return dirs
 
 
@@ -445,16 +456,30 @@ def _collect_accelerator(
         if out:
             lines = [ln.strip() for ln in out.splitlines() if ln.strip()]
             if lines:
-                parts = [p.strip() for p in lines[0].split(",")]
                 info["device_count"] = len(lines)
-                if len(parts) >= 1 and parts[0]:
-                    info["driver_version"] = parts[0]
-                if len(parts) >= 2 and parts[1]:
-                    info["device_model"] = parts[1]
-                if len(parts) >= 3 and parts[2]:
-                    info["vbios"] = parts[2]
-                if len(parts) >= 4 and parts[3] and clock_policy_override is None:
-                    info["clock_policy"] = parts[3]
+                drivers, models, vbios_set, pstates = set(), set(), set(), set()
+                for ln in lines:
+                    parts = [p.strip() for p in ln.split(",")]
+                    if len(parts) >= 1 and parts[0]:
+                        drivers.add(parts[0])
+                    if len(parts) >= 2 and parts[1]:
+                        models.add(parts[1])
+                    if len(parts) >= 3 and parts[2]:
+                        vbios_set.add(parts[2])
+                    if len(parts) >= 4 and parts[3]:
+                        pstates.add(parts[3])
+                if drivers:
+                    s_drv = sorted(drivers)
+                    info["driver_version"] = s_drv[0] if len(s_drv) == 1 else ",".join(s_drv)
+                if models:
+                    s_mod = sorted(models)
+                    info["device_model"] = s_mod[0] if len(s_mod) == 1 else ",".join(s_mod)
+                if vbios_set:
+                    s_vb = sorted(vbios_set)
+                    info["vbios"] = s_vb[0] if len(s_vb) == 1 else ",".join(s_vb)
+                if pstates and clock_policy_override is None:
+                    s_ps = sorted(pstates)
+                    info["clock_policy"] = s_ps[0] if len(s_ps) == 1 else ",".join(s_ps)
     return info
 
 
@@ -570,6 +595,7 @@ def sample_cpu_telemetry_csv(
     client_pid: Optional[int] = None,
     server_pid: Optional[int] = None,
     stop_file: Optional[Path] = None,
+    stop_flag: Optional[List[bool]] = None,
 ) -> int:
     """Sample 1Hz host /proc/stat (per-core + aggregate), cgroup cpu.stat, and optional client/server top-thread CPU."""
     cols = [
@@ -603,29 +629,64 @@ def sample_cpu_telemetry_csv(
                     ]
                 )
 
+    def _is_stopped() -> bool:
+        return bool(stop_flag and stop_flag[0]) or (stop_file is not None and stop_file.exists())
+
     if not rows:
         clk_tck = float(os.sysconf("SC_CLK_TCK")) if hasattr(os, "sysconf") else 100.0
         prev_agg, prev_cores = _read_proc_stat_all(root)
+        if prev_agg is None and (root / "proc" / "stat").exists():
+            time.sleep(0.02)
+            prev_agg, prev_cores = _read_proc_stat_all(root)
         prev_cg = _read_cgroup_throttled(root)
         prev_cli = _read_process_thread_ticks(root, client_pid) if client_pid else {}
         prev_srv = _read_process_thread_ticks(root, server_pid) if server_pid else {}
         prev_t = _monotonic_ns()
-        step_s = max(0.05, min(interval_s, duration_s if duration_s > 0 else interval_s))
-        deadline_ns = prev_t + int(round(max(0.05, duration_s) * 1e9)) if stop_file is None else None
+        if stop_file is not None:
+            step_s = max(0.05, float(interval_s))
+            deadline_ns: Optional[int] = None
+        else:
+            step_s = max(0.05, min(float(interval_s), float(duration_s) if duration_s > 0 else float(interval_s)))
+            deadline_ns = prev_t + int(round(max(0.05, float(duration_s)) * 1e9))
 
         if prev_agg is not None:
+            min_final_delta_s = min(0.05, step_s)
             while True:
-                if stop_file is not None and stop_file.exists():
+                stopped = _is_stopped()
+                if stopped and rows:
                     break
-                time.sleep(step_s)
+                wait_s = min_final_delta_s if stopped else step_s
+                sleep_end_ns = _monotonic_ns() + int(round(wait_s * 1e9))
+                while True:
+                    now_ns = _monotonic_ns()
+                    rem_s = (sleep_end_ns - now_ns) / 1e9
+                    if rem_s <= 0:
+                        break
+                    if not stopped and _is_stopped():
+                        stopped = True
+                        if rows:
+                            break
+                        min_end_ns = prev_t + int(round(min_final_delta_s * 1e9))
+                        if now_ns >= min_end_ns:
+                            break
+                        sleep_end_ns = min(sleep_end_ns, min_end_ns)
+                        rem_s = (sleep_end_ns - now_ns) / 1e9
+                    time.sleep(min(0.05, max(0.005, rem_s)))
+
+                stopped_now = stopped or _is_stopped()
                 cur_t = _monotonic_ns()
                 dt_s = max(1e-6, (cur_t - prev_t) / 1e9)
+                if stopped_now and rows and dt_s < 0.05:
+                    break
+
                 cur_agg, cur_cores = _read_proc_stat_all(root)
                 cur_cg = _read_cgroup_throttled(root)
                 cur_cli = _read_process_thread_ticks(root, client_pid) if client_pid else {}
                 cur_srv = _read_process_thread_ticks(root, server_pid) if server_pid else {}
                 if cur_agg is None:
-                    break
+                    if stopped_now or (deadline_ns is not None and cur_t >= deadline_ns):
+                        break
+                    continue
 
                 deltas = [max(0, cur_agg[i] - prev_agg[i]) for i in range(8)]
                 total = sum(deltas)
@@ -678,15 +739,17 @@ def sample_cpu_telemetry_csv(
                     cur_srv,
                     cur_t,
                 )
-                if deadline_ns is not None and cur_t >= deadline_ns:
+                if stopped_now or (deadline_ns is not None and cur_t >= deadline_ns):
                     break
 
     out_csv.parent.mkdir(parents=True, exist_ok=True)
-    with out_csv.open("w", encoding="utf-8", newline="") as f:
+    tmp_csv = out_csv.with_name("{0}.tmp.{1}".format(out_csv.name, os.getpid()))
+    with tmp_csv.open("w", encoding="utf-8", newline="") as f:
         w = csv.writer(f, lineterminator="\n")
         w.writerow(cols)
         for r in rows:
             w.writerow(r)
+    os.replace(str(tmp_csv), str(out_csv))
     return len(rows)
 
 
@@ -782,42 +845,115 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     parser.add_argument("--cpu-telemetry-out", type=Path, default=None, help="CSV path to sample host/process CPU & cgroup telemetry")
     parser.add_argument("--sample-cpu-sec", type=float, default=1.0, help="Duration in seconds for --cpu-telemetry-out sampling")
     parser.add_argument("--sample-interval-sec", type=float, default=1.0, help="Sampling interval in seconds (default 1.0)")
-    parser.add_argument("--client-pid", type=int, default=None, help="Optional benchmark client PID for top-thread CPU tracking")
-    parser.add_argument("--server-pid", type=int, default=None, help="Optional serving engine PID for top-thread CPU tracking")
+    parser.add_argument("--client-pid", type=int, default=None, help="Optional benchmark client PID for single-PID top-thread CPU tracking (/proc/<pid>/task/*)")
+    parser.add_argument("--server-pid", type=int, default=None, help="Optional serving engine PID for single-PID top-thread CPU tracking (/proc/<pid>/task/*)")
     parser.add_argument("--stop-file", type=Path, default=None, help="Optional sentinel file path to stop continuous CPU sampling")
     parser.add_argument("--out", type=Path, default=None, help="Output JSON path (stdout if omitted)")
     args = parser.parse_args(argv)
 
-    snap = collect_snapshot(
-        mode=args.mode,
-        work_dir=args.work_dir,
-        ipc_socket_path=args.ipc_path,
-        image_digest=args.image_digest,
-        clock_policy=args.clock_policy,
-        check_bins=args.check_bin,
-        mock_root=args.mock_root,
-        probe_only=args.probe_only,
-    )
-    if args.cpu_telemetry_out is not None:
-        mock_mode = args.mock_root is not None
-        root = args.mock_root.resolve() if args.mock_root is not None else Path("/")
-        sample_cpu_telemetry_csv(
-            args.cpu_telemetry_out,
-            boot_id=snap["clock_anchor"]["boot_id"],
-            root=root,
-            mock_mode=mock_mode,
-            duration_s=args.sample_cpu_sec,
-            interval_s=args.sample_interval_sec,
-            client_pid=args.client_pid,
-            server_pid=args.server_pid,
-            stop_file=args.stop_file,
+    stop_flag: List[bool] = [False]
+    prev_handlers: Dict[int, Any] = {}
+
+    def _handle_stop_sig(signum: int, frame: Any) -> None:
+        stop_flag[0] = True
+
+    if threading.current_thread() is threading.main_thread():
+        for sig_name in ("SIGTERM", "SIGINT"):
+            sig_obj = getattr(signal, sig_name, None)
+            if sig_obj is not None:
+                try:
+                    prev_handlers[int(sig_obj)] = signal.getsignal(sig_obj)
+                    signal.signal(sig_obj, _handle_stop_sig)
+                except (OSError, ValueError):
+                    pass
+
+    try:
+        snap = collect_snapshot(
+            mode=args.mode,
+            work_dir=args.work_dir,
+            ipc_socket_path=args.ipc_path,
+            image_digest=args.image_digest,
+            clock_policy=args.clock_policy,
+            check_bins=args.check_bin,
+            mock_root=args.mock_root,
+            probe_only=args.probe_only,
         )
-    text = json.dumps(snap, indent=2, ensure_ascii=False) + "\n"
-    if args.out is not None:
-        args.out.parent.mkdir(parents=True, exist_ok=True)
-        args.out.write_bytes(text.encode("utf-8"))
-    else:
-        sys.stdout.write(text)
+        text = json.dumps(snap, indent=2, ensure_ascii=False) + "\n"
+        # Persist --out immediately BEFORE entering continuous CPU sampling so early termination never drops env_runtime.json
+        if args.out is not None:
+            _atomic_write_text(args.out, text)
+
+        if args.cpu_telemetry_out is not None:
+            mock_mode = args.mock_root is not None
+            root = args.mock_root.resolve() if args.mock_root is not None else Path("/")
+            refresh_stop = threading.Event()
+            refresh_thread: Optional[threading.Thread] = None
+            if args.stop_file is not None and args.out is not None:
+                if args.probe_only or mock_mode:
+                    init_wait = max(0.15, min(1.0, float(args.sample_interval_sec)))
+                    max_wait = 5.0
+                else:
+                    # Exponential backoff on live hosts avoids hammering hy-smi/rocm-smi every 1s during long runs
+                    init_wait = max(2.0, float(args.sample_interval_sec))
+                    max_wait = 30.0
+
+                def _env_refresh_worker() -> None:
+                    cur_wait = init_wait
+                    while not refresh_stop.wait(cur_wait):
+                        if stop_flag[0] or args.stop_file.exists():
+                            break
+                        try:
+                            fresh = collect_snapshot(
+                                mode=args.mode,
+                                work_dir=args.work_dir,
+                                ipc_socket_path=args.ipc_path,
+                                image_digest=args.image_digest,
+                                clock_policy=args.clock_policy,
+                                check_bins=args.check_bin,
+                                mock_root=args.mock_root,
+                                probe_only=args.probe_only,
+                            )
+                        except Exception:
+                            cur_wait = min(max_wait, cur_wait * 2.0)
+                            continue
+                        if stop_flag[0] or args.stop_file.exists():
+                            break
+                        try:
+                            _atomic_write_text(args.out, json.dumps(fresh, indent=2, ensure_ascii=False) + "\n")
+                        except OSError:
+                            pass
+                        cur_wait = min(max_wait, cur_wait * 2.0)
+
+                refresh_thread = threading.Thread(target=_env_refresh_worker, daemon=True)
+                refresh_thread.start()
+
+            try:
+                sample_cpu_telemetry_csv(
+                    args.cpu_telemetry_out,
+                    boot_id=snap["clock_anchor"]["boot_id"],
+                    root=root,
+                    mock_mode=mock_mode,
+                    duration_s=args.sample_cpu_sec,
+                    interval_s=args.sample_interval_sec,
+                    client_pid=args.client_pid,
+                    server_pid=args.server_pid,
+                    stop_file=args.stop_file,
+                    stop_flag=stop_flag,
+                )
+            finally:
+                refresh_stop.set()
+                if refresh_thread is not None:
+                    refresh_thread.join(timeout=3.0)
+
+        if args.out is None:
+            sys.stdout.write(text)
+    finally:
+        if threading.current_thread() is threading.main_thread():
+            for sig_int, handler in prev_handlers.items():
+                try:
+                    signal.signal(sig_int, handler)
+                except (OSError, ValueError):
+                    pass
     return 0
 
 

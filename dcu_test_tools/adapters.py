@@ -49,18 +49,29 @@ def _parse_bench_start_utc(
     duration_s: float,
     utc_start_override: Optional[str],
     date_tz: Optional[str] = None,
+    utc_end_override: Optional[str] = None,
+    min_start_utc: Optional[str] = None,
 ) -> datetime:
     """Resolve benchmark run start UTC timestamp honestly.
 
     Priority:
       1. Explicit --run-start (RFC3339 start timestamp)
-      2. Explicit RFC3339 'date' field in bench JSON
-      3. Official vllm 'YYYYMMDD-HHMMSS' naive local completion timestamp:
+      2. Explicit utc_end_override (from `dcu_tools.py run` completion wall-clock - duration_s,
+         clamped >= min_start_utc so process startup overhead never shifts time_range into idle time)
+      3. Explicit RFC3339 'date' field in bench JSON
+      4. Official vllm 'YYYYMMDD-HHMMSS' naive local completion timestamp:
          interprets in --date-tz (or host local timezone) and subtracts duration_s!
-      4. File mtime - duration_s in UTC.
+      5. File mtime - duration_s in UTC.
     """
     if utc_start_override:
         return parse_rfc3339(utc_start_override).astimezone(timezone.utc)
+    if utc_end_override:
+        end_dt = parse_rfc3339(utc_end_override).astimezone(timezone.utc)
+        est_start = end_dt - timedelta(seconds=duration_s)
+        if min_start_utc:
+            min_dt = parse_rfc3339(min_start_utc).astimezone(timezone.utc)
+            return max(min_dt, est_start)
+        return est_start
     raw_date = data.get("date")
     if isinstance(raw_date, str) and raw_date.strip():
         s = raw_date.strip()
@@ -172,6 +183,27 @@ def _classify_error(err: Any) -> Optional[str]:
     return "RequestError"
 
 
+def _looks_like_openai_jsonl_record(obj: Any) -> bool:
+    if not isinstance(obj, Mapping):
+        return False
+    if "input_lens" in obj or "output_lens" in obj:
+        return False
+    marker_keys = (
+        "usage",
+        "prompt_tokens",
+        "output_tokens",
+        "ttft_ms",
+        "e2e_ms",
+        "latency_ms",
+        "request_id",
+        "submitted_at_ns",
+        "completed_at_ns",
+    )
+    if any(k in obj for k in marker_keys):
+        return True
+    return "status" in obj and "duration" not in obj
+
+
 def import_official_bench_serving(
     source_json_path: Path,
     out_raw_dir: Path,
@@ -183,6 +215,8 @@ def import_official_bench_serving(
     periodic_gen_samples: Optional[Sequence[Mapping[str, Any]]] = None,
     baseline_cum_gen_tokens: Optional[int] = None,
     utc_start_override: Optional[str] = None,
+    utc_end_override: Optional[str] = None,
+    min_start_utc: Optional[str] = None,
     date_tz: Optional[str] = None,
     env_runtime_clock_anchor: Optional[Mapping[str, Any]] = None,
 ) -> Dict[str, Any]:
@@ -209,22 +243,23 @@ def import_official_bench_serving(
             metrics_before_path=metrics_before_path,
             metrics_after_path=metrics_after_path,
             utc_start_override=utc_start_override,
+            utc_end_override=utc_end_override,
+            min_start_utc=min_start_utc,
             env_runtime_clock_anchor=env_runtime_clock_anchor,
         )
 
-    # Support single JSON object OR JSONL (detecting per-request JSONL vs official summary JSONL)
+    # Support single JSON object OR JSONL (scanning up to first 10 rows so error-only row 0 still detects openai_jsonl)
     if len(lines) == 1:
         data = json.loads(lines[0])
     else:
         try:
             data = json.loads(raw_text)
         except json.JSONDecodeError:
-            first_obj = json.loads(lines[0])
+            sample_objs = [json.loads(ln) for ln in lines[:10]]
             if (
                 source_kind == "auto"
-                and isinstance(first_obj, Mapping)
-                and "input_lens" not in first_obj
-                and ("usage" in first_obj or "prompt_tokens" in first_obj or "ttft_ms" in first_obj)
+                and all(isinstance(o, Mapping) and "input_lens" not in o and "output_lens" not in o for o in sample_objs)
+                and any(_looks_like_openai_jsonl_record(o) for o in sample_objs)
             ):
                 return import_openai_jsonl(
                     source_json_path,
@@ -233,16 +268,14 @@ def import_official_bench_serving(
                     metrics_before_path=metrics_before_path,
                     metrics_after_path=metrics_after_path,
                     utc_start_override=utc_start_override,
+                    utc_end_override=utc_end_override,
+                    min_start_utc=min_start_utc,
                     env_runtime_clock_anchor=env_runtime_clock_anchor,
                 )
             data = json.loads(lines[-1])
     if not isinstance(data, Mapping):
         raise ValueError(f"Official bench output must be a JSON object: {source_json_path}")
-    if (
-        source_kind == "auto"
-        and "input_lens" not in data
-        and ("usage" in data or "prompt_tokens" in data or "ttft_ms" in data)
-    ):
+    if source_kind == "auto" and _looks_like_openai_jsonl_record(data):
         return import_openai_jsonl(
             source_json_path,
             out_raw_dir,
@@ -250,6 +283,8 @@ def import_official_bench_serving(
             metrics_before_path=metrics_before_path,
             metrics_after_path=metrics_after_path,
             utc_start_override=utc_start_override,
+            utc_end_override=utc_end_override,
+            min_start_utc=min_start_utc,
             env_runtime_clock_anchor=env_runtime_clock_anchor,
         )
 
@@ -290,7 +325,15 @@ def import_official_bench_serving(
     sub_rows: List[Dict[str, Any]] = []
     req_rows: List[Dict[str, Any]] = []
 
-    start_dt = _parse_bench_start_utc(data, source_json_path, duration_s, utc_start_override, date_tz=date_tz)
+    start_dt = _parse_bench_start_utc(
+        data,
+        source_json_path,
+        duration_s,
+        utc_start_override,
+        date_tz=date_tz,
+        utc_end_override=utc_end_override,
+        min_start_utc=min_start_utc,
+    )
     utc_anchor = format_rfc3339_utc(start_dt)
     duration_ns = int(round(duration_s * 1e9))
 
@@ -505,6 +548,8 @@ def import_openai_jsonl(
     metrics_before_path: Optional[Path] = None,
     metrics_after_path: Optional[Path] = None,
     utc_start_override: Optional[str] = None,
+    utc_end_override: Optional[str] = None,
+    min_start_utc: Optional[str] = None,
     env_runtime_clock_anchor: Optional[Mapping[str, Any]] = None,
 ) -> Dict[str, Any]:
     """Adapter #2: Convert generic OpenAI-compatible per-request JSONL logs into raw_input.v1.
@@ -512,6 +557,7 @@ def import_openai_jsonl(
     Supports rows containing either flat fields (prompt_tokens, output_tokens, cached_tokens, ttft_ms, e2e_ms)
     or nested OpenAI 'usage' objects (usage.prompt_tokens, usage.completion_tokens,
     usage.prompt_tokens_details.cached_tokens).
+    Refuses to fabricate latency when completed rows omit both e2e_ms/latency_ms and monotonic timestamps.
     """
     raw_lines = [ln.strip() for ln in source_jsonl_path.read_text(encoding="utf-8-sig").splitlines() if ln.strip()]
     if not raw_lines:
@@ -520,32 +566,9 @@ def import_openai_jsonl(
     if not all(isinstance(r, Mapping) for r in records):
         raise ValueError(f"Every line in {source_jsonl_path} must be a JSON object")
 
-    out_raw_dir.mkdir(parents=True, exist_ok=True)
-    base_ns = 1_000_000_000
-    anchor_host = "imported"
-    anchor_boot = f"imported-{run_attempt_id}"
-    start_dt = (
-        parse_rfc3339(utc_start_override).astimezone(timezone.utc)
-        if utc_start_override
-        else datetime.fromtimestamp(source_jsonl_path.stat().st_mtime, tz=timezone.utc)
-    )
-    if isinstance(env_runtime_clock_anchor, Mapping):
-        e_mono = env_runtime_clock_anchor.get("monotonic_anchor_ns")
-        e_utc = env_runtime_clock_anchor.get("utc_anchor")
-        if isinstance(e_mono, int) and isinstance(e_utc, str):
-            try:
-                e_dt = parse_rfc3339(e_utc).astimezone(timezone.utc)
-                aligned = e_mono - int(round((e_dt - start_dt).total_seconds() * 1e9))
-                if aligned >= 0:
-                    base_ns = aligned
-                    anchor_host = str(env_runtime_clock_anchor.get("host_id") or anchor_host)
-                    anchor_boot = str(env_runtime_clock_anchor.get("boot_id") or anchor_boot)
-            except ValueError:
-                pass
-
-    sub_rows: List[Dict[str, Any]] = []
-    req_rows: List[Dict[str, Any]] = []
-    max_end_ns = base_ns
+    # First pass: validate timing and extract normalized fields before deriving wall span & clock anchor
+    parsed: List[Dict[str, Any]] = []
+    explicit_modes = set()
 
     for idx, rec in enumerate(records):
         req_id = str(rec.get("request_id") or rec.get("id") or f"req-{idx:06d}")
@@ -557,39 +580,179 @@ def import_openai_jsonl(
 
         in_tok = rec.get("prompt_tokens") if rec.get("prompt_tokens") is not None else usage.get("prompt_tokens")
         out_tok = rec.get("output_tokens") if rec.get("output_tokens") is not None else usage.get("completion_tokens")
-        cached_tok = (
-            rec.get("cached_tokens")
-            if "cached_tokens" in rec
-            else pt_details.get("cached_tokens")
-        )
+
+        top_cached = rec.get("cached_tokens")
+        nested_cached = pt_details.get("cached_tokens")
+        if top_cached is not None and nested_cached is not None:
+            if (
+                not isinstance(top_cached, bool)
+                and isinstance(top_cached, int)
+                and top_cached >= 0
+                and not isinstance(nested_cached, bool)
+                and isinstance(nested_cached, int)
+                and nested_cached >= 0
+            ):
+                cached_tok = max(top_cached, nested_cached)
+            else:
+                cached_tok = top_cached
+        elif top_cached is not None:
+            cached_tok = top_cached
+        else:
+            cached_tok = nested_cached
 
         err_cls = _classify_error(rec.get("error") or rec.get("error_class"))
         raw_status = str(rec.get("status") or ("failed" if err_cls else "completed")).lower()
         if raw_status not in ("completed", "failed", "timeout", "aborted"):
             raw_status = "timeout" if err_cls == "TimeoutError" else ("failed" if err_cls else "completed")
 
-        if isinstance(rec.get("submitted_at_ns"), int) and isinstance(rec.get("completed_at_ns"), int):
-            s_ns = int(rec["submitted_at_ns"])
-            c_ns = int(rec["completed_at_ns"])
-            ft_ns = int(rec["first_token_at_ns"]) if isinstance(rec.get("first_token_at_ns"), int) else None
+        raw_sub = rec.get("submitted_at_ns")
+        raw_comp = rec.get("completed_at_ns")
+        has_explicit_ns = (
+            not isinstance(raw_sub, bool)
+            and isinstance(raw_sub, int)
+            and not isinstance(raw_comp, bool)
+            and isinstance(raw_comp, int)
+        )
+        explicit_modes.add(has_explicit_ns)
+        if len(explicit_modes) > 1:
+            raise ValueError(
+                f"OpenAI JSONL file {source_jsonl_path.name} mixes explicit monotonic timestamps and relative ms offsets."
+            )
+
+        if has_explicit_ns:
+            s_val = int(raw_sub)
+            c_val = int(raw_comp)
+            raw_ft = rec.get("first_token_at_ns")
+            ft_val: Optional[int] = (
+                int(raw_ft) if (not isinstance(raw_ft, bool) and isinstance(raw_ft, int)) else None
+            )
+            if raw_status == "completed":
+                if c_val <= s_val:
+                    raise ValueError(
+                        f"OpenAI JSONL line {idx + 1} has non-positive monotonic duration ({s_val} -> {c_val})"
+                    )
+                if ft_val is not None and (ft_val < s_val or ft_val > c_val):
+                    raise ValueError(
+                        f"OpenAI JSONL line {idx + 1} has out-of-range first_token_at_ns={ft_val} outside [{s_val}, {c_val}]"
+                    )
         else:
             offset_ms = float(rec.get("start_offset_ms") or 0.0)
-            s_ns = base_ns + int(round(offset_ms * 1e6))
+            s_val = int(round(offset_ms * 1e6))
             e2e_ms = rec.get("e2e_ms") if rec.get("e2e_ms") is not None else rec.get("latency_ms")
             ttft_ms = rec.get("ttft_ms")
-            ft_ns = s_ns + int(round(float(ttft_ms) * 1e6)) if ttft_ms is not None else None
-            c_ns = s_ns + max(1, int(round(float(e2e_ms) * 1e6))) if e2e_ms is not None else (ft_ns or s_ns + 1_000_000)
+            if raw_status == "completed":
+                if e2e_ms is None:
+                    raise ValueError(
+                        f"OpenAI JSONL line {idx + 1} (status='completed') is missing timing fields "
+                        "('e2e_ms'/'latency_ms' or 'submitted_at_ns'+'completed_at_ns'); refusing to fabricate latency."
+                    )
+                e2e_f = float(e2e_ms)
+                if e2e_f <= 0.0:
+                    raise ValueError(f"OpenAI JSONL line {idx + 1} has non-positive e2e_ms={e2e_f!r}")
+                if ttft_ms is not None:
+                    ttft_f = float(ttft_ms)
+                    if ttft_f < 0.0 or ttft_f > e2e_f + 1e-6:
+                        raise ValueError(
+                            f"OpenAI JSONL line {idx + 1} has impossible timing: ttft_ms={ttft_f} > e2e_ms={e2e_f}"
+                        )
+                    ft_val = s_val + int(round(ttft_f * 1e6))
+                else:
+                    ft_val = None
+                c_val = s_val + max(1, int(round(e2e_f * 1e6)))
+            else:
+                ft_val = s_val + int(round(float(ttft_ms) * 1e6)) if ttft_ms is not None else None
+                if e2e_ms is not None:
+                    c_val = s_val + max(1, int(round(float(e2e_ms) * 1e6)))
+                elif ft_val is not None:
+                    c_val = max(s_val + 1, ft_val)
+                else:
+                    c_val = s_val + 1_000_000
 
-        if c_ns > max_end_ns:
-            max_end_ns = c_ns
+        parsed.append(
+            {
+                "idx": idx,
+                "req_id": req_id,
+                "req_att": req_att,
+                "is_warmup": is_warmup,
+                "status": raw_status,
+                "s_val": s_val,
+                "ft_val": ft_val,
+                "c_val": c_val,
+                "in_tok": int(in_tok) if in_tok is not None else None,
+                "out_tok": int(out_tok) if out_tok is not None else None,
+                "cached_tok": int(cached_tok) if cached_tok is not None and not isinstance(cached_tok, bool) else None,
+                "err_cls": err_cls,
+            }
+        )
+
+    use_explicit_ns = next(iter(explicit_modes))
+    min_s_val = min(p["s_val"] for p in parsed)
+    max_c_val = max(p["c_val"] for p in parsed)
+    wall_span_ns = max(1, max_c_val - min_s_val)
+    duration_s = round(wall_span_ns / 1e9, 6)
+
+    # Resolve run start UTC honestly (prefer same-boot clock_anchor for explicit ns, else mtime - duration_s)
+    if utc_start_override:
+        start_dt = parse_rfc3339(utc_start_override).astimezone(timezone.utc)
+    elif utc_end_override:
+        end_dt = parse_rfc3339(utc_end_override).astimezone(timezone.utc)
+        est = end_dt - timedelta(seconds=duration_s)
+        start_dt = max(parse_rfc3339(min_start_utc).astimezone(timezone.utc), est) if min_start_utc else est
+    else:
+        start_dt = None  # type: ignore[assignment]
+        if use_explicit_ns and isinstance(env_runtime_clock_anchor, Mapping):
+            e_mono_opt = env_runtime_clock_anchor.get("monotonic_anchor_ns")
+            e_utc_opt = env_runtime_clock_anchor.get("utc_anchor")
+            if isinstance(e_mono_opt, int) and isinstance(e_utc_opt, str) and abs(e_mono_opt - min_s_val) <= 86_400_000_000_000:
+                try:
+                    e_dt_opt = parse_rfc3339(e_utc_opt).astimezone(timezone.utc)
+                    start_dt = e_dt_opt - timedelta(seconds=(e_mono_opt - min_s_val) / 1e9)
+                except ValueError:
+                    start_dt = None  # type: ignore[assignment]
+        if start_dt is None:
+            mtime_utc = datetime.fromtimestamp(source_jsonl_path.stat().st_mtime, tz=timezone.utc)
+            start_dt = mtime_utc - timedelta(seconds=duration_s)
+
+    first_sub_ns = min_s_val if use_explicit_ns else 1_000_000_000
+    anchor_host = "imported"
+    anchor_boot = f"imported-{run_attempt_id}"
+    if isinstance(env_runtime_clock_anchor, Mapping):
+        e_mono = env_runtime_clock_anchor.get("monotonic_anchor_ns")
+        e_utc = env_runtime_clock_anchor.get("utc_anchor")
+        if isinstance(e_mono, int) and isinstance(e_utc, str):
+            try:
+                e_dt = parse_rfc3339(e_utc).astimezone(timezone.utc)
+                if not use_explicit_ns:
+                    aligned = e_mono - int(round((e_dt - start_dt).total_seconds() * 1e9))
+                    if aligned >= 0:
+                        first_sub_ns = aligned
+                        anchor_host = str(env_runtime_clock_anchor.get("host_id") or anchor_host)
+                        anchor_boot = str(env_runtime_clock_anchor.get("boot_id") or anchor_boot)
+                else:
+                    anchor_host = str(env_runtime_clock_anchor.get("host_id") or anchor_host)
+                    anchor_boot = str(env_runtime_clock_anchor.get("boot_id") or anchor_boot)
+            except ValueError:
+                pass
+
+    out_raw_dir.mkdir(parents=True, exist_ok=True)
+    sub_rows: List[Dict[str, Any]] = []
+    req_rows: List[Dict[str, Any]] = []
+
+    for p in parsed:
+        if use_explicit_ns:
+            s_ns, ft_ns, c_ns = p["s_val"], p["ft_val"], p["c_val"]
+        else:
+            s_ns = first_sub_ns + (p["s_val"] - min_s_val)
+            ft_ns = first_sub_ns + (p["ft_val"] - min_s_val) if p["ft_val"] is not None else None
+            c_ns = first_sub_ns + (p["c_val"] - min_s_val)
 
         sub_rows.append(
             {
                 "schema_version": SCHEMA_VERSION,
                 "run_attempt_id": run_attempt_id,
-                "request_id": req_id,
-                "request_attempt_id": req_att,
-                "is_warmup": is_warmup,
+                "request_id": p["req_id"],
+                "request_attempt_id": p["req_att"],
+                "is_warmup": p["is_warmup"],
                 "planned_at_ns": s_ns,
                 "dispatched_at_ns": s_ns,
                 "dispatch_status": "dispatched",
@@ -599,24 +762,22 @@ def import_openai_jsonl(
             {
                 "schema_version": SCHEMA_VERSION,
                 "run_attempt_id": run_attempt_id,
-                "request_id": req_id,
-                "request_attempt_id": req_att,
-                "status": raw_status,
+                "request_id": p["req_id"],
+                "request_attempt_id": p["req_att"],
+                "status": p["status"],
                 "clock": "monotonic",
                 "time_unit": "ns",
                 "submitted_at_ns": s_ns,
                 "first_token_at_ns": ft_ns,
                 "completed_at_ns": c_ns,
-                "prompt_tokens": int(in_tok) if in_tok is not None else None,
-                "output_tokens": int(out_tok) if out_tok is not None else None,
-                "cached_tokens": int(cached_tok) if cached_tok is not None else None,
-                "error_class": err_cls,
-                "source_locator": f"{source_jsonl_path.name}:{idx + 1}",
+                "prompt_tokens": p["in_tok"],
+                "output_tokens": p["out_tok"],
+                "cached_tokens": p["cached_tok"],
+                "error_class": p["err_cls"],
+                "source_locator": f"{source_jsonl_path.name}:{p['idx'] + 1}",
             }
         )
 
-    wall_span_ns = max(1, max_end_ns - min(r["submitted_at_ns"] for r in req_rows))
-    duration_s = round(wall_span_ns / 1e9, 6)
     (out_raw_dir / "submitted.jsonl").write_bytes(
         ("".join(json.dumps(r, ensure_ascii=False) + "\n" for r in sub_rows)).encode("utf-8")
     )
@@ -656,7 +817,7 @@ def import_openai_jsonl(
         "clock_domain_id": f"{anchor_host}:{anchor_boot[:12]}",
         "host_id": anchor_host,
         "boot_id": anchor_boot,
-        "monotonic_anchor_ns": min(r["submitted_at_ns"] for r in req_rows),
+        "monotonic_anchor_ns": first_sub_ns,
         "utc_anchor": format_rfc3339_utc(start_dt),
         "clock_uncertainty_ns": 1_000_000_000,
     }
