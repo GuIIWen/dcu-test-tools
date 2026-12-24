@@ -1,0 +1,226 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://dcu-test-tools.local/schemas/raw_input.v1.schema.json",
+  "title": "Raw Benchmark Input Contract v1",
+  "description": "Four-tier identity contract for submitted.jsonl, requests.jsonl, and events.jsonl.",
+  "type": "object",
+  "properties": {
+    "submitted_record": {
+      "type": "object",
+      "required": [
+        "schema_version",
+        "run_attempt_id",
+        "request_id",
+        "request_attempt_id",
+        "is_warmup",
+        "planned_at_ns",
+        "dispatched_at_ns",
+        "dispatch_status"
+      ],
+      "properties": {
+        "schema_version": {
+          "type": "integer",
+          "const": 1
+        },
+        "run_attempt_id": {
+          "type": "string",
+          "minLength": 1
+        },
+        "request_id": {
+          "type": "string",
+          "minLength": 1
+        },
+        "request_attempt_id": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "is_warmup": {
+          "type": "boolean"
+        },
+        "planned_at_ns": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "dispatched_at_ns": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "minimum": 0
+        },
+        "dispatch_status": {
+          "type": "string",
+          "enum": [
+            "dispatched",
+            "cancelled_before_send"
+          ]
+        }
+      }
+    },
+    "request_record": {
+      "type": "object",
+      "required": [
+        "schema_version",
+        "run_attempt_id",
+        "request_id",
+        "request_attempt_id",
+        "status",
+        "clock",
+        "time_unit",
+        "submitted_at_ns",
+        "completed_at_ns",
+        "source_locator"
+      ],
+      "properties": {
+        "schema_version": {
+          "type": "integer",
+          "const": 1
+        },
+        "run_attempt_id": {
+          "type": "string",
+          "minLength": 1
+        },
+        "request_id": {
+          "type": "string",
+          "minLength": 1
+        },
+        "request_attempt_id": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "status": {
+          "type": "string",
+          "enum": [
+            "completed",
+            "failed",
+            "timeout",
+            "aborted"
+          ]
+        },
+        "clock": {
+          "type": "string",
+          "enum": [
+            "monotonic"
+          ]
+        },
+        "time_unit": {
+          "type": "string",
+          "enum": [
+            "ns"
+          ]
+        },
+        "submitted_at_ns": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "first_token_at_ns": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "minimum": 0
+        },
+        "completed_at_ns": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "prompt_tokens": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "minimum": 0
+        },
+        "output_tokens": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "minimum": 0
+        },
+        "cached_tokens": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "minimum": 0
+        },
+        "error_class": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "source_locator": {
+          "type": "string",
+          "minLength": 1
+        },
+        "trial_id": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "session_id": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "revision": {
+          "type": [
+            "integer",
+            "string",
+            "null"
+          ]
+        }
+      }
+    },
+    "event_record": {
+      "type": "object",
+      "required": [
+        "run_attempt_id",
+        "request_id",
+        "request_attempt_id",
+        "event_seq",
+        "ts_ns",
+        "delta_tokens",
+        "granularity"
+      ],
+      "properties": {
+        "run_attempt_id": {
+          "type": "string",
+          "minLength": 1
+        },
+        "request_id": {
+          "type": "string",
+          "minLength": 1
+        },
+        "request_attempt_id": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "event_seq": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "ts_ns": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "delta_tokens": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "granularity": {
+          "type": "string",
+          "enum": [
+            "exact_token",
+            "periodic_counter",
+            "chunk_char_est"
+          ]
+        }
+      }
+    }
+  }
+}

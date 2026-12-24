@@ -1,0 +1,91 @@
+{
+  "bundle_id": "dcu-test-tools-generic",
+  "version": "1.0.0",
+  "visibility": "public",
+  "rules": [
+    {
+      "rule_id": "GEN-DISK-001",
+      "title": "Root filesystem low free space",
+      "severity": "error",
+      "applies_to": { "all": true },
+      "verified_date": "2026-12-24",
+      "evidence": "Low root disk causes container/runtime writes and temp files to fail mid-run.",
+      "expiry_condition": "Never expires while Linux root filesystem is used.",
+      "when": { "op": "lt", "field": "env.disks.root_free_gib", "value": 5.0 },
+      "message": "Root filesystem '/' has less than 5 GiB free.",
+      "remediation": "Free space on '/' or relocate container/temp storage off '/'."
+    },
+    {
+      "rule_id": "GEN-DISK-002",
+      "title": "Work volume low free space",
+      "severity": "error",
+      "applies_to": { "all": true },
+      "verified_date": "2026-12-24",
+      "evidence": "Insufficient work volume headroom truncates logs and raw benchmark artifacts.",
+      "expiry_condition": "Never expires.",
+      "when": { "op": "lt", "field": "env.disks.work_free_gib", "value": 20.0 },
+      "message": "Target work volume has less than 20 GiB free.",
+      "remediation": "Clean old artifacts or choose a work directory with >= 20 GiB free."
+    },
+    {
+      "rule_id": "GEN-IPC-001",
+      "title": "UNIX domain socket / IPC path exceeds 108 bytes",
+      "severity": "error",
+      "applies_to": { "all": true },
+      "verified_date": "2026-12-24",
+      "evidence": "Linux sun_path limit is 108 bytes; longer IPC socket paths fail serving startup.",
+      "expiry_condition": "Never expires on POSIX sun_path=108 kernels.",
+      "when": {
+        "op": "all",
+        "args": [
+          { "op": "exists", "field": "env.os_knobs.ipc_socket_path" },
+          { "op": "len_gt", "field": "env.os_knobs.ipc_socket_path", "value": 100 }
+        ]
+      },
+      "message": "IPC socket path approaches or exceeds the 108-byte UNIX domain socket limit.",
+      "remediation": "Use a shorter temporary or work directory for IPC sockets (<= 100 bytes)."
+    },
+    {
+      "rule_id": "GEN-HEALTH-001",
+      "title": "Health-check client timeout too short",
+      "severity": "error",
+      "applies_to": { "all": true },
+      "verified_date": "2026-12-24",
+      "evidence": "Short client /health timeouts during cold JIT warmup can leave stuck inflight checks.",
+      "expiry_condition": "Review if serving engines make /health non-blocking during warmup.",
+      "when": {
+        "op": "all",
+        "args": [
+          { "op": "exists", "field": "plan.health_check_timeout_s" },
+          { "op": "lt", "field": "plan.health_check_timeout_s", "value": 30 }
+        ]
+      },
+      "message": "Client health-check timeout is under 30s, risking premature disconnect during cold startup.",
+      "remediation": "Set health-check client timeout >= 30s and wait for process+ready-log+port before probing."
+    },
+    {
+      "rule_id": "GEN-KFD-001",
+      "title": "Available KFD system memory limit abnormally low",
+      "severity": "warn",
+      "applies_to": { "all": true },
+      "verified_date": "2026-12-24",
+      "evidence": "Low KFD system memory limit causes multi-card pinned-memory OOM during startup.",
+      "expiry_condition": "Never expires for KFD-backed accelerators.",
+      "when": { "op": "lt", "field": "env.memory_kfd.kfd_available_gib", "value": 64.0 },
+      "message": "Available KFD system memory is below 64 GiB.",
+      "remediation": "Run diagnostics/pinned-memory-probe/pinned_memory_probe.py before launching large multi-card jobs."
+    },
+    {
+      "rule_id": "GEN-CPU-001",
+      "title": "Automatic NUMA balancing enabled",
+      "severity": "warn",
+      "applies_to": { "all": true },
+      "verified_date": "2026-12-24",
+      "evidence": "kernel.numa_balancing=1 can induce soft page-fault latency spikes with large pinned host buffers.",
+      "expiry_condition": "Review per workload if no host pinned buffers or RDMA are used.",
+      "when": { "op": "eq", "field": "env.cpu_env.numa_balancing", "value": 1 },
+      "message": "kernel.numa_balancing is enabled (1), which can add tail-latency jitter across NUMA nodes.",
+      "remediation": "Ensure A/B comparison runs match numa_balancing settings or disable it where permitted."
+    }
+  ]
+}
